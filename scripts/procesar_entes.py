@@ -135,6 +135,7 @@ def _ronda():
         ERROR: 0,
         SIN_CORREO: 0,
         EXTRANJERO: 0,
+        OMITIDO: 0,
     }
     if not ids:
         return resumen(log, **contadores)
@@ -226,6 +227,9 @@ def _procesar_mensaje(contexto, mensaje_id, carpeta, fila):
     servicio = contexto["servicio"]
     try:
         mensaje = leer_mensaje(servicio, mensaje_id, clog)
+        previo_hilo = _envio_previo_del_hilo(contexto, mensaje_id, mensaje.get("thread_id"), clog)
+        if previo_hilo is not None:
+            return previo_hilo
         datos = contexto["agente"].extraer(**_para_agente(mensaje))
     except _NO_CAPTURAR:
         raise
@@ -310,7 +314,11 @@ def _procesar_mensaje(contexto, mensaje_id, carpeta, fila):
         )
         try:
             registro.guardar_envio_entes(
-                mensaje_id, registro_caso.get("correo"), radicado, envio.get("detalle")
+                mensaje_id,
+                registro_caso.get("correo"),
+                radicado,
+                envio.get("detalle"),
+                thread_id=mensaje.get("thread_id") or "",
             )
         except Exception as error:
             clog.error("No se pudo anotar el envío en runs.db: %s", error)
@@ -330,6 +338,31 @@ def _procesar_mensaje(contexto, mensaje_id, carpeta, fila):
         )
     registro.borrar_hueco(mensaje_id)
     return _fallo(contexto, mensaje_id, registro_caso, envio["detalle"], clog)
+
+
+def _envio_previo_del_hilo(contexto, mensaje_id, thread_id, clog):
+    """Un hilo es un caso: si otro correo del hilo ya generó el formulario, este no se envía."""
+    previo = registro.envio_entes_del_hilo(thread_id, mensaje_id)
+    if not previo:
+        return None
+    try:
+        storage.cambiar_etiquetas(
+            mensaje_id,
+            agregar=[GMAIL_LABEL_REVISION_MANUAL],
+            quitar=[GMAIL_LABEL_ENTES],
+            servicio=contexto["servicio"],
+        )
+    except Exception as error:
+        clog.error("No se pudo poner la etiqueta Revisión manual: %s", error)
+    clog.warning(
+        "Omitido: el hilo %s ya tiene formulario de Entes (gmail_id %s, %s); gmail_id %s no se envía "
+        "y queda en revisión manual, sin leer",
+        thread_id,
+        previo.get("mensaje_id"),
+        previo.get("enviado_en"),
+        mensaje_id,
+    )
+    return OMITIDO
 
 
 def _verificar_antes_de_enviar(contexto, mensaje_id, registro_caso, clog):

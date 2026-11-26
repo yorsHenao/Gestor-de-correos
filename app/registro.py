@@ -38,6 +38,26 @@ CREATE TABLE IF NOT EXISTS casos_rt (
     thread_slack TEXT,
     datos TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS dp_clasificados (
+    mensaje_id TEXT PRIMARY KEY,
+    correo TEXT NOT NULL,
+    thread_id TEXT,
+    fecha TEXT NOT NULL,
+    ruta TEXT,
+    texto TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_dp_clasificados_correo_fecha ON dp_clasificados (correo, fecha);
+CREATE INDEX IF NOT EXISTS idx_dp_clasificados_hilo ON dp_clasificados (thread_id);
+CREATE TABLE IF NOT EXISTS dp_agrupados (
+    mensaje_id TEXT PRIMARY KEY,
+    caso_principal TEXT NOT NULL,
+    correo TEXT,
+    thread_id TEXT,
+    motivo TEXT,
+    fecha TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_dp_agrupados_hilo ON dp_agrupados (thread_id);
+CREATE INDEX IF NOT EXISTS idx_casos_rt_hilo ON casos_rt (json_extract(datos, '$.correo.thread_id_gmail'));
 DROP TABLE IF EXISTS ejecuciones;
 DROP TABLE IF EXISTS eventos;
 DROP TABLE IF EXISTS alertas;
@@ -54,7 +74,18 @@ def conectar():
     conexion = sqlite3.connect(DB_PATH, timeout=30)
     conexion.row_factory = sqlite3.Row
     conexion.executescript(_ESQUEMA)
+    _migrar(conexion)
     return conexion
+
+
+def _migrar(conexion):
+    columnas = {fila[1] for fila in conexion.execute("PRAGMA table_info(envios_entes)")}
+    if "thread_id" not in columnas:
+        conexion.execute("ALTER TABLE envios_entes ADD COLUMN thread_id TEXT")
+    conexion.execute(
+        "CREATE INDEX IF NOT EXISTS idx_envios_entes_hilo ON envios_entes (thread_id)"
+    )
+    conexion.commit()
 
 
 def _ejecutar(sql, parametros=()):
@@ -110,18 +141,112 @@ def borrar_hueco(mensaje_id):
     _ejecutar("DELETE FROM hueco_entes WHERE mensaje_id = ?", (mensaje_id,))
 
 
-def guardar_envio_entes(mensaje_id, correo="", radicado="", detalle=""):
+def guardar_envio_entes(mensaje_id, correo="", radicado="", detalle="", thread_id=""):
     _ejecutar(
-        "INSERT INTO envios_entes (mensaje_id, correo, radicado, detalle, enviado_en) "
-        "VALUES (?, ?, ?, ?, ?) ON CONFLICT(mensaje_id) DO UPDATE SET "
+        "INSERT INTO envios_entes (mensaje_id, correo, radicado, detalle, enviado_en, thread_id) "
+        "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(mensaje_id) DO UPDATE SET "
         "correo = excluded.correo, radicado = excluded.radicado, detalle = excluded.detalle, "
-        "enviado_en = excluded.enviado_en, veces = envios_entes.veces + 1",
-        (mensaje_id, correo or "", radicado or "", (detalle or "")[:500], ahora()),
+        "enviado_en = excluded.enviado_en, veces = envios_entes.veces + 1, "
+        "thread_id = COALESCE(NULLIF(excluded.thread_id, ''), envios_entes.thread_id)",
+        (mensaje_id, correo or "", radicado or "", (detalle or "")[:500], ahora(), thread_id or ""),
     )
 
 
 def leer_envio_entes(mensaje_id):
     filas = _consultar("SELECT * FROM envios_entes WHERE mensaje_id = ?", (mensaje_id,))
+    return filas[0] if filas else None
+
+
+def envio_entes_del_hilo(thread_id, excluir_mensaje=""):
+    """Formulario ya enviado a Entes desde otro correo del mismo hilo de Gmail."""
+    thread_id = str(thread_id or "").strip()
+    if not thread_id:
+        return None
+    filas = _consultar(
+        "SELECT * FROM envios_entes WHERE thread_id = ? AND mensaje_id != ? "
+        "ORDER BY enviado_en LIMIT 1",
+        (thread_id, str(excluir_mensaje or "")),
+    )
+    return filas[0] if filas else None
+
+
+def caso_rt_del_hilo(thread_id):
+    """Caso RT base del hilo de Gmail (el más antiguo): {mensaje_id, estado, datos} o None."""
+    thread_id = str(thread_id or "").strip()
+    if not thread_id:
+        return None
+    filas = _consultar(
+        "SELECT mensaje_id, estado, datos FROM casos_rt "
+        "WHERE json_extract(datos, '$.correo.thread_id_gmail') = ? "
+        "ORDER BY COALESCE(json_extract(datos, '$.creado'), '') LIMIT 1",
+        (thread_id,),
+    )
+    if not filas:
+        return None
+    fila = filas[0]
+    try:
+        datos = json.loads(fila["datos"])
+    except (TypeError, ValueError):
+        datos = {}
+    datos["estado"] = fila["estado"]
+    return {"mensaje_id": fila["mensaje_id"], "estado": fila["estado"], "datos": datos}
+
+
+def registrar_dp(mensaje_id, correo, thread_id, fecha, ruta, texto=""):
+    _ejecutar(
+        "INSERT INTO dp_clasificados (mensaje_id, correo, thread_id, fecha, ruta, texto) "
+        "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(mensaje_id) DO UPDATE SET "
+        "correo = excluded.correo, thread_id = excluded.thread_id, fecha = excluded.fecha, "
+        "ruta = excluded.ruta, texto = excluded.texto",
+        (mensaje_id, correo, thread_id or "", fecha, ruta or "", texto or ""),
+    )
+
+
+def hilo_registrado(thread_id, excluir_mensaje=""):
+    """Otro correo del mismo hilo ya se clasificó como DP o quedó agrupado."""
+    thread_id = str(thread_id or "").strip()
+    if not thread_id:
+        return False
+    parametros = (thread_id, str(excluir_mensaje or ""))
+    return bool(
+        _consultar(
+            "SELECT 1 FROM dp_clasificados WHERE thread_id = ? AND mensaje_id != ? LIMIT 1",
+            parametros,
+        )
+        or _consultar(
+            "SELECT 1 FROM dp_agrupados WHERE thread_id = ? AND mensaje_id != ? LIMIT 1",
+            parametros,
+        )
+    )
+
+
+def dp_del_correo(correo, desde, thread_id="", excluir_mensaje="", incluir_ids=()):
+    """DP del mismo correo de peticionaria en otros hilos desde la fecha dada (ISO) o de la
+    ronda actual (incluir_ids), más antiguos primero."""
+    incluir_ids = [str(i) for i in (incluir_ids or ()) if i]
+    ventana = "fecha >= ?"
+    if incluir_ids:
+        ventana = f"(fecha >= ? OR mensaje_id IN ({', '.join('?' for _ in incluir_ids)}))"
+    return _consultar(
+        "SELECT mensaje_id, correo, thread_id, fecha, ruta, texto FROM dp_clasificados "
+        f"WHERE correo = ? AND {ventana} AND COALESCE(thread_id, '') != ? AND mensaje_id != ? "
+        "ORDER BY fecha",
+        (correo, desde, *incluir_ids, str(thread_id or ""), str(excluir_mensaje or "")),
+    )
+
+
+def registrar_agrupado(mensaje_id, caso_principal, correo="", thread_id="", motivo=""):
+    _ejecutar(
+        "INSERT INTO dp_agrupados (mensaje_id, caso_principal, correo, thread_id, motivo, fecha) "
+        "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(mensaje_id) DO UPDATE SET "
+        "caso_principal = excluded.caso_principal, correo = excluded.correo, "
+        "thread_id = excluded.thread_id, motivo = excluded.motivo, fecha = excluded.fecha",
+        (mensaje_id, caso_principal, correo or "", thread_id or "", (motivo or "")[:500], ahora()),
+    )
+
+
+def leer_agrupado(mensaje_id):
+    filas = _consultar("SELECT * FROM dp_agrupados WHERE mensaje_id = ?", (mensaje_id,))
     return filas[0] if filas else None
 
 

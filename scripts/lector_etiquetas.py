@@ -1,3 +1,11 @@
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+for ruta in (str(ROOT), str(ROOT / "scripts")):
+    if ruta not in sys.path:
+        sys.path.insert(0, ruta)
+
 from autenticar import autenticar, servicio_google
 
 if __name__ == "__main__":

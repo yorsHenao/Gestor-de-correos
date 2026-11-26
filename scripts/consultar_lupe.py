@@ -159,12 +159,19 @@ def _correo_ofuscado(texto):
     return "xxxx" in correo or "@xxx" in correo
 
 
+def _correo_interno(correo):
+    return _correo_limpio(correo).endswith("@rappi.com")
+
+
 def _correo_busqueda(datos):
-    """Soy Rappi del PDF si está; si no, el correo de quien envió el Gmail."""
+    """Soy Rappi del PDF si está; si no, el correo de quien envió el Gmail. Nunca @rappi.com."""
     correo_rt = _correo_limpio(datos.get("correo_rt"))
-    if "@" in correo_rt:
+    if "@" in correo_rt and not _correo_interno(correo_rt):
         return correo_rt
-    return _correo_limpio(datos.get("correo_peticionario"))
+    correo_peticionario = _correo_limpio(datos.get("correo_peticionario"))
+    if "@" in correo_peticionario and not _correo_interno(correo_peticionario):
+        return correo_peticionario
+    return ""
 
 
 def _candidatos(datos):
@@ -175,7 +182,7 @@ def _candidatos(datos):
     if documento:
         lista.append((documento, "documento"))
     correo = _correo_busqueda(datos)
-    if "@" in correo:
+    if "@" in correo and not _correo_interno(correo):
         lista.append((correo, "correo"))
     if datos.get("telefono"):
         lista.append((str(datos["telefono"]).strip(), "telefono"))
@@ -526,8 +533,13 @@ def _consultar_caso(ruta_caso, page):
     clog = log_caso(log, ruta_caso)
     informacion = storage.leer_caso(ruta_caso)
     candidatos = _candidatos(informacion.get("correo", {}))
-    dato_busqueda = candidatos[0][0] if candidatos else "no disponible"
-    clog.info("Lupe: buscando %s", dato_busqueda)
+    dato_busqueda = candidatos[0][0] if candidatos else ""
+    clog.info(
+        "Lupe: buscando %s (gmail_id %s, hilo %s)",
+        f"{candidatos[0][1]} {dato_busqueda}" if candidatos else "sin dato válido de la peticionaria",
+        ruta_caso,
+        informacion.get("correo", {}).get("thread_id_gmail") or "-",
+    )
 
     page.goto(URL_LUPE)
     manejar_sesion(page)
@@ -546,6 +558,7 @@ def _consultar_caso(ruta_caso, page):
         enviado = enviar_correo_no_encontrado(ruta_caso, dato_busqueda)
         informacion["cuenta_no_encontrada"] = True
         informacion["completado"] = enviado
+        informacion["pendiente_informacion"] = bool(enviado)
         storage.guardar_caso(ruta_caso, informacion)
         if enviado:
             clog.warning("Resultado: sin cuenta en Lupe; se pidió información al peticionario")

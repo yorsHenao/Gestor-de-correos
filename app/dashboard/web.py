@@ -36,6 +36,7 @@ _ORDEN_RT = (
     "Sin cuenta",
     "Sin cuenta - enviado",
     "Sin cuenta - pendiente",
+    "Sin cuenta - pendiente información",
 )
 _ORDEN_ENTES = (
     "enviado a Entes",

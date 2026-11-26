@@ -1,3 +1,4 @@
+import json
 import os
 import sys
 from datetime import datetime
@@ -9,7 +10,15 @@ load_dotenv(BASE_DIR / ".env")
 from email.utils import parseaddr
 from app.alertas import alertar
 from autenticar import autenticar, servicio_google
-from agentes.agente_extractor_rt import AgenteExtractorRT
+from agentes.agente_extractor_rt import (
+    AgenteExtractorRT,
+    depurar_datos_internos,
+    es_correo_interno,
+    fuentes_datos,
+    limpiar_reenvio_interno,
+    texto_fuentes,
+)
+from config import GMAIL_REPLY_TO
 from consultar_lupe import consultar_lupe
 from clasificar_correos_gmail import (
     LABEL_MANUAL,
@@ -159,6 +168,145 @@ def _enviar_a_revision_manual(servicio, gmail_id, razon, correo):
     )
 
 
+CAMPOS_DATOS_NUEVOS = ("id_rt", "numero_documento", "telefono", "correo_rt")
+RETOMADO = "retomados"
+MANUAL = "revision_manual"
+ERROR = "errores"
+
+
+def _es_envio_propio(remitente_email):
+    """Correo que sale de nuestro lado (Legal o notificaciones), no una respuesta de la peticionaria."""
+    correo = str(remitente_email or "").strip().lower()
+    if not es_correo_interno(correo):
+        return False
+    _, respuesta = parseaddr(GMAIL_REPLY_TO or "")
+    if respuesta and correo == respuesta.strip().lower():
+        return True
+    return correo.split("@", 1)[0].startswith("notificaciones")
+
+
+def _valor_comparable(campo, valor):
+    if campo == "correo_rt":
+        correo = str(valor or "").strip().lower()
+        return "" if "@" not in correo or es_correo_interno(correo) else correo
+    if campo == "telefono":
+        return storage.llave_telefono(valor)
+    if campo == "numero_documento":
+        return storage.llave_documento(valor)
+    return "".join(c for c in str(valor or "") if c.isdigit())
+
+
+def _datos_conocidos(datos):
+    correo = datos.get("correo") or {}
+    lupe = datos.get("lupe") or {}
+    conocidos = set()
+    for campo in CAMPOS_DATOS_NUEVOS:
+        conocidos.add(_valor_comparable(campo, correo.get(campo)))
+    conocidos.add(_valor_comparable("id_rt", lupe.get("id")))
+    conocidos.add(_valor_comparable("correo_rt", correo.get("correo_peticionario")))
+    for continuacion in correo.get("continuaciones") or []:
+        for campo, valor in (continuacion.get("datos") or {}).items():
+            conocidos.add(_valor_comparable(campo, valor))
+    conocidos.discard("")
+    return conocidos
+
+
+def _datos_nuevos(resultado_ia, datos):
+    conocidos = _datos_conocidos(datos)
+    nuevos = {}
+    for campo in CAMPOS_DATOS_NUEVOS:
+        valor = str(resultado_ia.get(campo) or "").strip()
+        comparable = _valor_comparable(campo, valor)
+        if comparable and comparable not in conocidos:
+            nuevos[campo] = valor
+    return nuevos
+
+
+def _continuar_hilo(contexto, caso, gmail_id, thread_id, asunto, remitente, remitente_email, cuerpo, adjuntos, fecha):
+    """Correo nuevo en un hilo que ya tiene caso RT. Devuelve RETOMADO, MANUAL o ERROR."""
+    servicio = contexto["servicio"]
+    base_id = caso["mensaje_id"]
+    estado = caso["estado"]
+    datos = caso["datos"]
+    clog = log_caso(log, base_id)
+
+    def a_manual(razon):
+        clog.warning(
+            "Hilo %s, gmail_id %s: decisión manual (caso %s, %s) — %s",
+            thread_id, gmail_id, base_id, estado, razon,
+        )
+        _enviar_a_revision_manual(
+            servicio, gmail_id, f"{razon} (caso {base_id}, hilo {thread_id})", base_id
+        )
+        return MANUAL
+
+    if estado != storage.ESTADO_SIN_CUENTA_PENDIENTE_INFO:
+        return a_manual(f"correo nuevo en un hilo con caso RT «{estado}»")
+    if _es_envio_propio(remitente_email):
+        return a_manual("envío propio de Legal o notificaciones, no es respuesta de la peticionaria")
+
+    _, correo_extraido = _obtener_peticionario(remitente, f"{cuerpo}\n{adjuntos}")
+    correo_hilo = storage.llave_correo(correo_extraido)
+    correo_caso = storage.llave_correo((datos.get("correo") or {}).get("correo_peticionario"))
+    if correo_hilo and correo_caso and correo_hilo != correo_caso:
+        return a_manual("los datos son de otra persona (correo de peticionaria distinto al del caso)")
+
+    cuerpo_limpio, nombres_internos = limpiar_reenvio_interno(cuerpo, remitente)
+    resultado_ia = contexto["extractor"].extraer(asunto, f"{cuerpo_limpio} {adjuntos}".strip())
+    depurar_datos_internos(resultado_ia, nombres_internos)
+    clog.info(
+        "Hilo %s, gmail_id %s: datos del correo de continuación: %s",
+        thread_id, gmail_id, texto_fuentes(fuentes_datos(resultado_ia, asunto, cuerpo_limpio, adjuntos)),
+    )
+    correo_ia = storage.llave_correo(resultado_ia.get("correo_peticionario"))
+    if not correo_hilo and correo_ia and correo_caso and correo_ia != correo_caso:
+        return a_manual("los datos son de otra persona (correo de peticionaria distinto al del caso)")
+
+    nuevos = _datos_nuevos(resultado_ia, datos)
+    if not nuevos:
+        return a_manual("no trae datos nuevos de la peticionaria")
+
+    original = json.loads(json.dumps(datos))
+    correo = datos.setdefault("correo", {})
+    correo.update(nuevos)
+    correo["fecha_recibido"] = fecha
+    correo.setdefault("continuaciones", []).append({
+        "gmail_id": gmail_id,
+        "thread_id_gmail": thread_id,
+        "fecha_recibido": fecha,
+        "datos": dict(nuevos),
+    })
+    datos["cuenta_no_encontrada"] = False
+    datos["completado"] = False
+    datos["pendiente_informacion"] = False
+    datos.pop("estado", None)
+    original.pop("estado", None)
+    storage.guardar_caso(base_id, datos)
+    clog.info(
+        "Hilo %s, gmail_id %s: decisión retomado; el caso %s vuelve a Lupe con %s",
+        thread_id, gmail_id, base_id, ", ".join(sorted(nuevos)),
+    )
+    try:
+        resultado_lupe = consultar_lupe(base_id, page=contexto["lupe"].pagina())
+    except (DetenerFlujo, LupeSesionRequerida, LupeOcupado):
+        storage.guardar_caso(base_id, original)
+        raise
+    except Exception:
+        storage.guardar_caso(base_id, original)
+        clog.exception(
+            "Falló Lupe al retomar el caso; vuelve a «%s» y el correo %s sigue sin leer",
+            storage.ESTADO_SIN_CUENTA_PENDIENTE_INFO, gmail_id,
+        )
+        return ERROR
+    if resultado_lupe == "revision_manual":
+        _enviar_a_revision_manual(
+            servicio, gmail_id, f"caso {base_id} retomado y enviado a revisión manual por Lupe", base_id
+        )
+        return MANUAL
+    storage.marcar_leido(gmail_id, servicio)
+    return RETOMADO
+
+
 def procesar_correos_rt():
     """Procesa la cola RT con un solo navegador de Lupe. Devuelve los casos con error."""
     with SesionLupe(paso="rt") as lupe:
@@ -213,6 +361,7 @@ def _procesar_cola(lupe):
         "revision_manual": 0,
         "errores": 0,
         "duplicados": 0,
+        RETOMADO: 0,
         "pausa_ia": 0,
     }
     duplicados_vistos = {}
@@ -281,6 +430,40 @@ def _procesar_cola(lupe):
             continue
         fecha = _fecha_ddmmaaaa(_fecha_peticion(cuerpo, fecha_raw))
 
+        try:
+            caso_hilo = storage.caso_rt_del_hilo(thread_id_gmail)
+        except Exception as error:
+            errores += 1
+            log_caso(log, remitente_email).error(
+                "No se pudo revisar si el hilo %s ya tiene caso RT; el correo %s sigue sin leer: %s",
+                thread_id_gmail, mensaje["id"], error,
+            )
+            continue
+        if caso_hilo and caso_hilo["mensaje_id"] != mensaje["id"]:
+            try:
+                decision = _continuar_hilo(
+                    {"servicio": servicio, "extractor": extractor, "lupe": lupe},
+                    caso_hilo, mensaje["id"], thread_id_gmail, asunto, remitente,
+                    remitente_email, cuerpo, adjuntos, fecha,
+                )
+            except (DetenerFlujo, LupeSesionRequerida, LupeOcupado):
+                raise
+            except Exception as error:
+                if es_infraestructura(error):
+                    _pausar_ronda(contadores, len(mensajes), error, caso_hilo["mensaje_id"])
+                    break
+                errores += 1
+                log_caso(log, caso_hilo["mensaje_id"]).error(
+                    "No se pudo revisar la continuación del hilo %s (gmail_id %s); sigue sin leer: %s",
+                    thread_id_gmail, mensaje["id"], error,
+                )
+                continue
+            if decision == RETOMADO:
+                contadores[RETOMADO] += 1
+            elif decision == ERROR:
+                errores += 1
+            continue
+
         _, correo_peticionario = _obtener_peticionario(
             remitente, f"{cuerpo}\n{adjuntos}"
         )
@@ -307,10 +490,12 @@ def _procesar_cola(lupe):
             )
             continue
 
-        texto_extraer = f"{cuerpo} {adjuntos}".strip()
+        cuerpo_limpio, nombres_internos = limpiar_reenvio_interno(cuerpo, remitente)
+        texto_extraer = f"{cuerpo_limpio} {adjuntos}".strip()
 
         try:
             resultado_ia = extractor.extraer(asunto, texto_extraer)
+            depurar_datos_internos(resultado_ia, nombres_internos)
         except Exception as error:
             if es_infraestructura(error):
                 _pausar_ronda(
@@ -322,6 +507,13 @@ def _procesar_cola(lupe):
                 "IA no disponible para extraer el caso; el correo sigue sin leer para la siguiente ronda: %s", error
             )
             continue
+
+        log_caso(log, correo_peticionario or remitente_email).info(
+            "Datos extraídos (gmail_id %s, hilo %s): %s",
+            mensaje["id"],
+            thread_id_gmail,
+            texto_fuentes(fuentes_datos(resultado_ia, asunto, cuerpo_limpio, adjuntos)),
+        )
 
         datos = {
             "completado": False,
@@ -490,6 +682,7 @@ def _procesar_cola(lupe):
         contadores["procesados"]
         - contadores["completados"]
         - contadores["duplicados"]
+        - contadores[RETOMADO]
         - errores
     )
     resumen(log, **contadores)

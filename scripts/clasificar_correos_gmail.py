@@ -1,5 +1,6 @@
 import sys
 import re
+from datetime import datetime, timedelta
 from unicodedata import normalize
 from email.utils import parseaddr
 from pathlib import Path
@@ -9,12 +10,15 @@ try:
     from scripts.agentes.agente_clasificador import clasificar_correo
 except ModuleNotFoundError:
     from agentes.agente_clasificador import clasificar_correo
+from agentes.agente_agrupador import MISMO_ASUNTO, comparar_dp, recortar
+from agentes.agente_extractor_rt import limpiar_reenvio_interno
 from entes.telefono import tiene_telefono_extranjero as _tiene_telefono_extranjero
 from gmail_cuerpo import extraer_contenido
 from flow_control import DetenerFlujo, comprobar_detener, salir_por_red
 from config import (
     CORREOS_REVISION_MANUAL,
     DOMINIOS_REVISION_MANUAL,
+    GMAIL_LABEL_AGRUPADO,
     GMAIL_LABEL_ELIMINAR_DEUDA_RTS,
     GMAIL_LABEL_ENTES,
     GMAIL_LABEL_FACTURACION,
@@ -25,6 +29,7 @@ from config import (
     IA_PROVIDER,
 )
 import logging
+from app import registro
 from app.alertas import alertar
 from utils.exceptions import es_falla_de_red, es_infraestructura
 from utils.logger import log_caso, obtener_log, resumen, resumir_error
@@ -42,6 +47,9 @@ LABEL_OTROS       = GMAIL_LABEL_OTROS
 LABEL_FACTURACION = GMAIL_LABEL_FACTURACION
 LABEL_RESTAURANTES = GMAIL_LABEL_RESTAURANTES
 LABEL_ELIMINAR_DEUDA_RTS = GMAIL_LABEL_ELIMINAR_DEUDA_RTS
+LABEL_AGRUPADO = GMAIL_LABEL_AGRUPADO
+VENTANA_AGRUPADOS_DIAS = 15
+ESTADO_RT_PENDIENTE_INFO = "Sin cuenta - pendiente información"
 CONFIANZA_MINIMA = 0.75
 CORREO_HUB = "recepcion.hub@rappi.com"
 
@@ -55,6 +63,8 @@ _ETIQUETA_NOMBRES = {
     LABEL_FACTURACION: "Facturación",
     LABEL_RESTAURANTES: "Restaurantes",
 }
+if LABEL_AGRUPADO:
+    _ETIQUETA_NOMBRES[LABEL_AGRUPADO] = "DP agrupado"
 
 
 def _truncar(texto, max_len=100):
@@ -75,6 +85,8 @@ def _imprimir_clasificacion(
     etiqueta_id,
     confianza,
     razon,
+    mensaje_id="",
+    thread_id="",
 ):
     """Una línea por correo; WARNING si queda en revisión manual."""
     cat_txt = ", ".join(categorias) if categorias else "—"
@@ -85,6 +97,8 @@ def _imprimir_clasificacion(
     texto = f"{_nombre_etiqueta(etiqueta_id)} | IA {ia_txt} | {razon}"
     if resumen_ia:
         texto += f" | {_truncar(resumen_ia, 100)}"
+    if mensaje_id:
+        texto += f" | gmail_id {mensaje_id} | hilo {thread_id or '-'}"
     nivel = logging.WARNING if etiqueta_id == LABEL_MANUAL else logging.INFO
     log_caso(log, correo_peticionario).log(nivel, texto)
 
@@ -415,6 +429,108 @@ def _decidir_etiqueta(resultado, texto="", remitente=""):
         return LABEL_MANUAL, f"categoría no mapeada: {categoria}"
 
 
+def _fecha_mensaje(msg):
+    try:
+        return datetime.fromtimestamp(int(msg["internalDate"]) / 1000).isoformat(timespec="seconds")
+    except (KeyError, TypeError, ValueError, OSError):
+        return datetime.now().isoformat(timespec="seconds")
+
+
+def _llave_peticionaria(correo):
+    """Correo de la peticionaria para agrupar: vacío si es interno, del hub o de Legal."""
+    from storage import llave_correo
+
+    return llave_correo(correo)
+
+
+def _texto_dp(asunto, cuerpo, adjuntos, remitente):
+    limpio, _ = limpiar_reenvio_interno(f"{cuerpo}\n{adjuntos}", remitente)
+    return recortar(f"Asunto: {asunto}\n{limpio}")
+
+
+def _caso_rt_del_hilo(thread_id, mensaje_id):
+    try:
+        caso = registro.caso_rt_del_hilo(thread_id)
+    except Exception as error:
+        log.warning("No se pudo revisar el caso RT del hilo %s en runs.db: %s", thread_id, error)
+        return None
+    if caso and caso["mensaje_id"] != mensaje_id:
+        return caso
+    return None
+
+
+def _hilo_registrado(thread_id, mensaje_id):
+    try:
+        return registro.hilo_registrado(thread_id, mensaje_id)
+    except Exception as error:
+        log.warning("No se pudo revisar el hilo %s en runs.db: %s", thread_id, error)
+        return False
+
+
+def _registrar_dp(mensaje_id, llave, thread_id, fecha, etiqueta, texto):
+    if not llave or etiqueta == LABEL_OTROS:
+        return
+    try:
+        registro.registrar_dp(mensaje_id, llave, thread_id, fecha, _nombre_etiqueta(etiqueta), texto)
+    except Exception as error:
+        log.warning("No se pudo registrar el DP %s en runs.db: %s", mensaje_id, error)
+
+
+def _revisar_agrupado(servicio, mensaje_id, thread_id, llave, texto, ids_ronda, estado):
+    """True si el DP repite otro del mismo correo en otro hilo: queda en la etiqueta de agrupados, sin leer."""
+    if not llave:
+        return False
+    if not LABEL_AGRUPADO:
+        if not estado.get("aviso_agrupado"):
+            estado["aviso_agrupado"] = True
+            log.warning(
+                "GMAIL_LABEL_AGRUPADO no está en el .env: no se agrupan DP repetidos y se procesa como hoy"
+            )
+        return False
+    desde = (datetime.now() - timedelta(days=VENTANA_AGRUPADOS_DIAS)).isoformat(timespec="seconds")
+    try:
+        anteriores = registro.dp_del_correo(llave, desde, thread_id, mensaje_id, ids_ronda)
+    except Exception as error:
+        log_caso(log, llave).warning("No se pudo consultar DP anteriores en runs.db; sigue normal: %s", error)
+        return False
+    if not anteriores:
+        return False
+    try:
+        decision = comparar_dp(mensaje_id, texto, anteriores)
+    except Exception as error:
+        if es_infraestructura(error):
+            raise
+        log_caso(log, llave).warning(
+            "IA no disponible para comparar DP (gmail_id %s, hilo %s); se toma como distintos: %s",
+            mensaje_id, thread_id, error,
+        )
+        return False
+    ids = ", ".join(a["mensaje_id"] for a in anteriores)
+    if decision["decision"] != MISMO_ASUNTO:
+        log_caso(log, llave).info(
+            "DP distinto de %s (gmail_id %s, hilo %s): %s; se procesa normal",
+            ids, mensaje_id, thread_id, decision["motivo"] or "sin motivo",
+        )
+        return False
+    servicio.users().messages().modify(
+        userId="me",
+        id=mensaje_id,
+        body={"addLabelIds": [LABEL_AGRUPADO], "removeLabelIds": ["INBOX"]},
+    ).execute()
+    try:
+        registro.registrar_agrupado(
+            mensaje_id, decision["caso_principal"], llave, thread_id, decision["motivo"]
+        )
+    except Exception as error:
+        log_caso(log, llave).warning("No se pudo anotar el agrupado en runs.db: %s", error)
+    _imprimir_clasificacion(
+        llave, "", [], LABEL_AGRUPADO, 0,
+        f"DP repetido de {decision['caso_principal']} — agrupado sin leer: {decision['motivo'] or 'sin motivo'}",
+        mensaje_id, thread_id,
+    )
+    return True
+
+
 def clasificar_correos():
     creds    = autenticar()
     servicio = servicio_google("gmail", "v1", creds)
@@ -427,7 +543,16 @@ def clasificar_correos():
 
     mensajes = resultado.get("messages", [])
     log.info("INBOX: %d correo(s) sin leer | IA: %s", len(mensajes), IA_PROVIDER)
-    contadores = {"procesados": 0, "completados": 0, "revision_manual": 0, "errores": 0}
+    contadores = {
+        "procesados": 0,
+        "completados": 0,
+        "revision_manual": 0,
+        "errores": 0,
+        "continuacion_rt": 0,
+        "agrupados": 0,
+    }
+    estado_ronda = {}
+    ids_ronda = []
     if not mensajes:
         resumen(log, **contadores)
         return
@@ -476,6 +601,29 @@ def clasificar_correos():
                 continue
 
             thread_id = msg["threadId"]
+            caso_hilo = _caso_rt_del_hilo(thread_id, mensaje["id"])
+            if caso_hilo and caso_hilo["estado"] == ESTADO_RT_PENDIENTE_INFO:
+                servicio.users().messages().modify(
+                    userId="me",
+                    id=mensaje["id"],
+                    body={"addLabelIds": [LABEL_RT], "removeLabelIds": ["INBOX"]},
+                ).execute()
+                _imprimir_clasificacion(
+                    correo_peticionario, "", [], LABEL_RT, 0,
+                    f"continuación del caso RT {caso_hilo['mensaje_id']} ({ESTADO_RT_PENDIENTE_INFO}) — a RT",
+                    mensaje["id"], thread_id,
+                )
+                contadores["continuacion_rt"] += 1
+                continue
+            if caso_hilo:
+                _imprimir_clasificacion(
+                    correo_peticionario, "", [], LABEL_MANUAL, 0,
+                    f"hilo con caso RT {caso_hilo['mensaje_id']} «{caso_hilo['estado']}» — revisión manual",
+                    mensaje["id"], thread_id,
+                )
+                _marcar_revision_manual(servicio, mensaje["id"])
+                continue
+
             resultado_hilo = servicio.users().threads().get(
                 userId="me", id=thread_id, format="metadata"
             ).execute()
@@ -487,10 +635,12 @@ def clasificar_correos():
             categorias_nuestras = {
                 LABEL_RT, LABEL_ELIMINAR_DEUDA_RTS, LABEL_ENTES, LABEL_MANUAL,
                 LABEL_OTROS, LABEL_FACTURACION,
-                LABEL_RESTAURANTES,
+                LABEL_RESTAURANTES, LABEL_AGRUPADO,
             }
             categorias_nuestras.discard("")
             ya_gestionado = bool(etiquetas_existentes_en_hilo & categorias_nuestras)
+            if not ya_gestionado:
+                ya_gestionado = _hilo_registrado(thread_id, mensaje["id"])
 
             if ya_gestionado:
                 _imprimir_clasificacion(
@@ -500,6 +650,8 @@ def clasificar_correos():
                     LABEL_MANUAL,
                     0,
                     "hilo ya clasificado — revisión manual",
+                    mensaje["id"],
+                    thread_id,
                 )
 
                 _marcar_revision_manual(servicio, mensaje["id"])
@@ -514,8 +666,18 @@ def clasificar_correos():
                     LABEL_MANUAL,
                     0,
                     razon_fija,
+                    mensaje["id"],
+                    thread_id,
                 )
                 _marcar_revision_manual(servicio, mensaje["id"])
+                continue
+
+            llave = _llave_peticionaria(correo_peticionario)
+            texto_dp = _texto_dp(asunto, cuerpo, adjuntos, remitente)
+            if _revisar_agrupado(
+                servicio, mensaje["id"], thread_id, llave, texto_dp, ids_ronda, estado_ronda
+            ):
+                contadores["agrupados"] += 1
                 continue
 
             etiqueta = None
@@ -541,6 +703,8 @@ def clasificar_correos():
                 etiqueta,
                 resultado_ia.get("confianza", 0),
                 razon,
+                mensaje["id"],
+                thread_id,
             )
 
             servicio.users().messages().modify(
@@ -551,6 +715,8 @@ def clasificar_correos():
                     "removeLabelIds": ["INBOX"]
                 }
             ).execute()
+            _registrar_dp(mensaje["id"], llave, thread_id, _fecha_mensaje(msg), etiqueta, texto_dp)
+            ids_ronda.append(mensaje["id"])
             if etiqueta != LABEL_MANUAL:
                 contadores["completados"] += 1
         except Exception as error:
@@ -573,7 +739,11 @@ def clasificar_correos():
             log.error("No se pudo clasificar el correo %s; queda en la bandeja para la siguiente ronda: %s", mensaje["id"], error)
 
     contadores["revision_manual"] = (
-        contadores["procesados"] - contadores["completados"] - contadores["errores"]
+        contadores["procesados"]
+        - contadores["completados"]
+        - contadores["errores"]
+        - contadores["continuacion_rt"]
+        - contadores["agrupados"]
     )
     resumen(log, **contadores)
 

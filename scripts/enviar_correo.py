@@ -75,11 +75,22 @@ def _cuerpo_rt_rl(nombre_rt, correo_rt, nombre_rl, correo_rl):
 </html>"""
 
 
+def _dato_visible(valor):
+    """Dato que se puede mostrar a la peticionaria: nunca vacío, «no disponible» ni @rappi.com."""
+    texto = " ".join(str(valor or "").split())
+    if not texto or texto.lower() == "no disponible" or "@rappi.com" in texto.lower():
+        return ""
+    return texto
+
+
 def _cuerpo_no_encontrado(nombre, correo, dato):
+    correo = _dato_visible(correo)
+    dato = _dato_visible(dato)
+    tramo_dato = f" - {dato} -" if dato else ""
     return f"""<html>
 <body>
 <p>Estimado/a,<br><strong>{nombre}</strong><br>{correo}</p>
-<p>Rappi se encuentra realizando las verificaciones correspondientes respecto de su petición, sin embargo, con el correo o los datos aportados en el escrito de petición - {dato} - no se encuentra una cuenta activa en la Aplicación "Soy Rappi".</p>
+<p>Rappi se encuentra realizando las verificaciones correspondientes respecto de su petición, sin embargo, con el correo o los datos aportados en el escrito de petición{tramo_dato} no se encuentra una cuenta activa en la Aplicación "Soy Rappi".</p>
 <p>De conformidad con lo anterior, le solicitamos la siguiente información:</p>
 <ul>
 <li>Nombre de registro en la aplicación Soy Rappi</li>

@@ -25,7 +25,12 @@ ESTADOS_PETICION_REPETIDA = frozenset({
     ESTADO_PETICION_REPETIDA_REVISAR,
 })
 ESTADO_DOS_IDS_REVISAR = "Dos IDs en la petición - revisar"
-ESTADOS_SIN_CUENTA = frozenset({"Sin cuenta - enviado", "Sin cuenta - pendiente"})
+ESTADO_SIN_CUENTA_PENDIENTE_INFO = "Sin cuenta - pendiente información"
+ESTADOS_SIN_CUENTA = frozenset({
+    "Sin cuenta - enviado",
+    "Sin cuenta - pendiente",
+    ESTADO_SIN_CUENTA_PENDIENTE_INFO,
+})
 ESTADOS_CRUCE_PETICIONARIO = ESTADOS_DUPLICADO_RT | {"Caso manual"} | ESTADOS_SIN_CUENTA
 CORREO_HUB = "recepcion.hub@rappi.com"
 MESES_FECHA = {
@@ -91,7 +96,11 @@ def guardar_caso(mensaje_id, datos):
 
 def _estado_caso(info):
     if info.get("cuenta_no_encontrada"):
+        if info.get("cerrado_qa"):
+            return "Completado"
         if info.get("completado"):
+            if info.get("pendiente_informacion"):
+                return ESTADO_SIN_CUENTA_PENDIENTE_INFO
             return "Sin cuenta - enviado"
         return "Sin cuenta - pendiente"
     if (info.get("slack") or {}).get("estado") == "caso_manual":
@@ -131,6 +140,9 @@ def sincronizar_cierres_qa():
             continue
         if estado_sheet == "Completado":
             datos["completado"] = True
+            if datos.get("pendiente_informacion"):
+                datos["pendiente_informacion"] = False
+                datos["cerrado_qa"] = True
             registro.guardar_caso_rt(datos, _estado_caso(datos))
             continue
         if correo_cambio:
@@ -191,6 +203,12 @@ def referencia_duplicado_rt(mensaje_id):
     if not id_rt or not regla or estado not in ESTADOS_DUPLICADO_RT:
         return None
     return id_rt, estado, regla
+
+
+def caso_rt_del_hilo(thread_id):
+    from app import registro
+
+    return registro.caso_rt_del_hilo(thread_id)
 
 
 def buscar_duplicado_rt(id_rt):
