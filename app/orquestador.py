@@ -64,6 +64,7 @@ ESPERA_REVISION_SEG = 0.5
 _ORIGENES_SIN_PAUSA = frozenset({"manual", "dashboard"})
 _confirmar = threading.Event()
 _paso_en_curso = None
+_proc_en_curso = None
 _cortar_ciclo = False
 _lanzamiento_pendiente = False
 _lanzamiento_lock = threading.Lock()
@@ -323,8 +324,35 @@ def _quitar_pendiente_lupe(nombre):
         log.warning("No se pudieron actualizar los pasos pendientes de Lupe: %s", error, **_extra())
 
 
+def terminar_paso_en_curso():
+    proc = _proc_en_curso
+    if proc is None or proc.poll() is not None:
+        return False
+    log.warning(
+        "Servicio deteniéndose: se corta el paso %s (PID %s) para que no siga solo",
+        _paso_en_curso or "-",
+        proc.pid,
+        **_extra(),
+    )
+    try:
+        if os.name == "nt":
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+                timeout=15,
+            )
+        else:
+            proc.kill()
+        proc.wait(timeout=15)
+    except Exception as error:
+        log.warning("No se pudo cortar el paso en curso: %s", error, **_extra())
+    return True
+
+
 def ejecutar_paso(nombre, ciclo_id=None, origen="manual", eco=None, modo_automatico=None):
-    global _paso_en_curso
+    global _paso_en_curso, _proc_en_curso
     if nombre not in PASOS:
         raise ValueError(f"Paso desconocido: {nombre}. Opciones: {', '.join(ORDEN)}")
     definicion = PASOS[nombre]
@@ -370,6 +398,7 @@ def ejecutar_paso(nombre, ciclo_id=None, origen="manual", eco=None, modo_automat
             errors="replace",
             creationflags=banderas,
         )
+        _proc_en_curso = proc
         lector = threading.Thread(target=_leer_salida, args=(proc, lineas, eco), daemon=True)
         lector.start()
         try:
@@ -384,6 +413,7 @@ def ejecutar_paso(nombre, ciclo_id=None, origen="manual", eco=None, modo_automat
         codigo = -1
     finally:
         _paso_en_curso = None
+        _proc_en_curso = None
 
     salida = "".join(lineas)
     minutos = (time.monotonic() - inicio) / 60

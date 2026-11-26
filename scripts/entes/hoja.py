@@ -29,8 +29,18 @@ def accion_fila(estado, completado=""):
 
 
 def indice():
+    return _mapa(leer_valores())
+
+
+def fila_actual(mensaje_id):
+    if not DRIVE_SHEETS_ENTES_ID:
+        raise RuntimeError("DRIVE_SHEETS_ENTES_ID no está en el .env")
+    return _mapa(storage.leer_rango(DRIVE_SHEETS_ENTES_ID, "F:H")).get(str(mensaje_id or "").strip())
+
+
+def _mapa(valores):
     mapa = {}
-    for fila in leer_valores():
+    for fila in valores:
         estado = fila[0] if len(fila) > 0 else ""
         mensaje = str(fila[1]).strip() if len(fila) > 1 else ""
         completado = fila[2] if len(fila) > 2 else ""

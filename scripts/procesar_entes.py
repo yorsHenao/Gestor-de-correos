@@ -1,6 +1,11 @@
+import json
+import os
 import sys
 import tempfile
+from datetime import datetime
 from pathlib import Path
+
+from filelock import FileLock, Timeout
 
 SCRIPTS = Path(__file__).resolve().parent
 ROOT = SCRIPTS.parent
@@ -14,6 +19,7 @@ from app import registro
 from app.alertas import alertar
 from autenticar import servicio_google
 from config import (
+    ENTES_CANDADO,
     ENTES_MAX_CORREOS,
     ENTES_MAX_FALLOS_RONDA,
     ENTES_MAX_INTENTOS,
@@ -21,7 +27,7 @@ from config import (
     GMAIL_LABEL_REVISION_MANUAL,
 )
 from entes import formulario, hoja
-from entes.correo import correo_agente, leer_mensaje, listar_ids_entes
+from entes.correo import correo_agente, etiquetas_mensaje, leer_mensaje, listar_ids_entes
 from entes.imagenes import completar_con_imagenes
 from entes.lupe import consultar_cuenta
 from flow_control import DetenerFlujo, comprobar_detener, salir_por_red
@@ -52,9 +58,73 @@ ERROR = "errores"
 SIN_CORREO = "sin_correo"
 OMITIDO = "omitido"
 EXTRANJERO = "extranjero"
+MOTIVO_ENVIANDO = "enviando"
+MOTIVO_ENVIADO = "enviado"
 
 
 def procesar_entes():
+    bloqueo = formulario.bloqueo_envio_real()
+    if bloqueo:
+        log.warning("Envío real a Entes bloqueado (%s); la ronda no procesa correos", bloqueo)
+        return resumen(log)
+    candado = _tomar_candado()
+    if candado is None:
+        return resumen(log)
+    try:
+        return _ronda()
+    finally:
+        _soltar_candado(candado)
+
+
+def _info_candado():
+    return ENTES_CANDADO.with_name(ENTES_CANDADO.name + ".json")
+
+
+def _leer_info_candado():
+    try:
+        return json.loads(_info_candado().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def _tomar_candado():
+    ENTES_CANDADO.parent.mkdir(parents=True, exist_ok=True)
+    candado = FileLock(str(ENTES_CANDADO))
+    try:
+        candado.acquire(timeout=0)
+    except Timeout:
+        dueno = _leer_info_candado()
+        log.warning(
+            "Entes ya está corriendo en otro proceso (PID %s desde %s); esta ronda no hace nada "
+            "para no enviar dos veces",
+            dueno.get("pid", "?"),
+            dueno.get("inicio", "?"),
+        )
+        return None
+    previo = _leer_info_candado()
+    if previo.get("pid") and previo.get("pid") != os.getpid():
+        log.warning(
+            "Candado de Entes recuperado: el proceso anterior (PID %s desde %s) ya no está",
+            previo.get("pid"),
+            previo.get("inicio", "?"),
+        )
+    try:
+        _info_candado().write_text(
+            json.dumps({"pid": os.getpid(), "inicio": datetime.now().isoformat(timespec="seconds")}),
+            encoding="utf-8",
+        )
+    except OSError as error:
+        log.warning("No se pudo anotar el dueño del candado de Entes: %s", error)
+    return candado
+
+
+def _soltar_candado(candado):
+    if _leer_info_candado().get("pid") == os.getpid():
+        _info_candado().unlink(missing_ok=True)
+    candado.release()
+
+
+def _ronda():
     servicio = servicio_google("gmail", "v1")
     ids = listar_ids_entes(servicio, ENTES_MAX_CORREOS)
     log.info("Cola entes: %d correo(s) sin leer", len(ids))
@@ -78,8 +148,20 @@ def procesar_entes():
     try:
         indice = hoja.indice()
     except Exception as error:
-        log.warning("No se pudo leer el Sheet de Entes; se sigue con los correos: %s", error)
-        indice = {}
+        detalle = resumir_error(error)
+        log.warning(
+            "No se pudo leer el Sheet de Entes; la ronda no envía nada para no duplicar y "
+            "los %d correo(s) siguen sin leer: %s",
+            len(ids),
+            detalle,
+        )
+        alertar(
+            "entes_infra",
+            "Entes pausado: no se pudo leer el Sheet",
+            f"{detalle}. Los correos se reintentarán en la siguiente ronda.",
+        )
+        contadores[ERROR] += 1
+        return resumen(log, **contadores)
     with SesionLupe(paso="entes") as lupe, tempfile.TemporaryDirectory() as carpeta:
         contexto["lupe"] = lupe
         contexto["indice"] = indice
@@ -210,10 +292,34 @@ def _procesar_mensaje(contexto, mensaje_id, carpeta, fila):
         registro_caso["causal"],
         len(elegidos),
     )
-    envio = _enviar_con_reintento(playwright, campos, clog)
+    previo = _verificar_antes_de_enviar(contexto, mensaje_id, registro_caso, clog)
+    if previo is not None:
+        return previo
+    registro.guardar_hueco(mensaje_id, registro_caso, MOTIVO_ENVIANDO)
+    try:
+        envio = _enviar_con_reintento(playwright, campos, clog)
+    except ErrorInfraestructura:
+        registro.borrar_hueco(mensaje_id)
+        raise
     if envio["estado"] == formulario.ENVIO_OK:
-        registro.guardar_hueco(mensaje_id, registro_caso, "enviado")
+        radicado = envio.get("radicado") or ""
+        clog.info(
+            "Formulario aceptado por Entes: gmail_id %s, radicado %s",
+            mensaje_id,
+            radicado or "sin número en la respuesta",
+        )
+        try:
+            registro.guardar_envio_entes(
+                mensaje_id, registro_caso.get("correo"), radicado, envio.get("detalle")
+            )
+        except Exception as error:
+            clog.error("No se pudo anotar el envío en runs.db: %s", error)
+        registro.guardar_hueco(mensaje_id, registro_caso, MOTIVO_ENVIADO)
         return _cerrar_enviado(mensaje_id, registro_caso, clog)
+    if envio["estado"] == formulario.ENVIO_BLOQUEADO:
+        registro.borrar_hueco(mensaje_id)
+        clog.warning("%s; el correo sigue sin leer", envio["detalle"])
+        return OMITIDO
     if envio["estado"] == formulario.ENVIO_INCIERTO:
         return _a_revision(
             contexto,
@@ -222,7 +328,55 @@ def _procesar_mensaje(contexto, mensaje_id, carpeta, fila):
             f"Envío incierto, no se reintenta para no duplicar: {envio['detalle']}",
             clog,
         )
+    registro.borrar_hueco(mensaje_id)
     return _fallo(contexto, mensaje_id, registro_caso, envio["detalle"], clog)
+
+
+def _verificar_antes_de_enviar(contexto, mensaje_id, registro_caso, clog):
+    try:
+        etiquetas = etiquetas_mensaje(contexto["servicio"], mensaje_id)
+        fila = hoja.fila_actual(mensaje_id)
+        envio_previo = registro.leer_envio_entes(mensaje_id)
+    except _NO_CAPTURAR:
+        raise
+    except Exception as error:
+        _elevar_si_infra(error)
+        detalle = resumir_error(error)
+        clog.warning("No se pudo verificar Gmail/Sheet justo antes de enviar; no se envía: %s", detalle)
+        return _fallo(contexto, mensaje_id, registro_caso, f"Verificación previa: {detalle}", clog)
+    if "UNREAD" not in etiquetas or GMAIL_LABEL_ENTES not in etiquetas:
+        clog.warning(
+            "El correo ya no está sin leer en la cola de Entes (gmail_id %s); no se envía",
+            mensaje_id,
+        )
+        return OMITIDO
+    if fila:
+        accion = hoja.accion_fila(fila.get("estado"), fila.get("completado"))
+        if accion == "cerrar":
+            clog.warning(
+                "El Sheet ya marca el gmail_id %s como enviado/cerrado; no se reenvía", mensaje_id
+            )
+            try:
+                storage.marcar_leido(mensaje_id)
+            except Exception as error:
+                clog.error("No se pudo marcar leído; sigue sin leer: %s", error)
+                return OMITIDO
+            return COMPLETADO
+        if accion == "quieto":
+            clog.warning(
+                "Estado «%s» en el Sheet justo antes de enviar; no se envía", fila.get("estado")
+            )
+            return OMITIDO
+    if envio_previo:
+        return _a_revision(
+            contexto,
+            mensaje_id,
+            registro_caso,
+            f"Ya enviado a Entes el {envio_previo.get('enviado_en')} según runs.db; "
+            "el correo volvió a la cola y no se reenvía",
+            clog,
+        )
+    return None
 
 
 def _enviar_con_reintento(playwright, campos, clog):
@@ -247,7 +401,16 @@ def _cerrar_hueco(contexto, mensaje_id, hueco, clog):
         "mensaje_id": mensaje_id,
     }
     motivo = hueco.get("motivo") or ""
-    if motivo != "enviado":
+    if motivo == MOTIVO_ENVIANDO:
+        clog.warning("Envío a Entes interrumpido en una ronda anterior: no se reenvía")
+        return _a_revision(
+            contexto,
+            mensaje_id,
+            registro_caso,
+            "Envío interrumpido: no se sabe si el formulario llegó a Entes; revisar antes de reenviar",
+            clog,
+        )
+    if motivo != MOTIVO_ENVIADO:
         # Motivo desconocido: no se cierra como enviado ni se crea correo o formulario.
         clog.warning("Hueco con motivo desconocido %s: se borra y el caso va a revisión manual", motivo)
         return _a_revision(
@@ -261,7 +424,9 @@ def _cerrar_hueco(contexto, mensaje_id, hueco, clog):
 def _cerrar_enviado(mensaje_id, registro_caso, clog):
     if hoja.cerrar_caso(registro_caso, hoja.ESTADO_ENVIADO_ENTES, clog):
         registro.borrar_hueco(mensaje_id)
-        clog.info("Formulario enviado a Entes; estado actualizado y correo leído")
+        clog.info(
+            "Formulario enviado a Entes (gmail_id %s); estado actualizado y correo leído", mensaje_id
+        )
         return COMPLETADO
     clog.warning("Formulario enviado, pero falta cerrar el caso; se intentará en la próxima ronda")
     return ERROR

@@ -18,6 +18,14 @@ CREATE TABLE IF NOT EXISTS hueco_entes (
     causal TEXT,
     motivo TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS envios_entes (
+    mensaje_id TEXT PRIMARY KEY,
+    correo TEXT,
+    radicado TEXT,
+    detalle TEXT,
+    enviado_en TEXT NOT NULL,
+    veces INTEGER NOT NULL DEFAULT 1
+);
 CREATE TABLE IF NOT EXISTS ultimo_ciclo (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     inicio TEXT NOT NULL
@@ -102,6 +110,21 @@ def borrar_hueco(mensaje_id):
     _ejecutar("DELETE FROM hueco_entes WHERE mensaje_id = ?", (mensaje_id,))
 
 
+def guardar_envio_entes(mensaje_id, correo="", radicado="", detalle=""):
+    _ejecutar(
+        "INSERT INTO envios_entes (mensaje_id, correo, radicado, detalle, enviado_en) "
+        "VALUES (?, ?, ?, ?, ?) ON CONFLICT(mensaje_id) DO UPDATE SET "
+        "correo = excluded.correo, radicado = excluded.radicado, detalle = excluded.detalle, "
+        "enviado_en = excluded.enviado_en, veces = envios_entes.veces + 1",
+        (mensaje_id, correo or "", radicado or "", (detalle or "")[:500], ahora()),
+    )
+
+
+def leer_envio_entes(mensaje_id):
+    filas = _consultar("SELECT * FROM envios_entes WHERE mensaje_id = ?", (mensaje_id,))
+    return filas[0] if filas else None
+
+
 def guardar_caso_rt(datos, estado):
     correo = datos.get("correo") or {}
     lupe = datos.get("lupe") or {}
@@ -143,7 +166,8 @@ def listar_casos_rt_abiertos():
         "'Completado', 'Caso manual', 'Sin cuenta - enviado', "
         "'Petición repetida - caso gestionado', "
         "'Petición repetida - caso pendiente', "
-        "'Petición repetida - revisar')"
+        "'Petición repetida - revisar', "
+        "'Dos IDs en la petición - revisar')"
     )
 
 

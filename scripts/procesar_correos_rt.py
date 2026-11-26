@@ -12,17 +12,14 @@ from autenticar import autenticar, servicio_google
 from agentes.agente_extractor_rt import AgenteExtractorRT
 from consultar_lupe import consultar_lupe
 from clasificar_correos_gmail import (
-    CONFIANZA_MINIMA,
     LABEL_MANUAL,
     LABEL_RT,
     _es_cuenta_desactivada_o_eliminada,
     _es_recepcion_hub,
     _es_reclamo_aliado_operativo,
     _obtener_peticionario,
-    _rt_sin_cola_operativa,
     razon_revision_fija,
 )
-from agentes.agente_clasificador import clasificar_correo
 from entes.correo import _fecha_peticion
 from gmail_cuerpo import extraer_contenido, mensaje_tiene_pdf_o_word
 from flow_control import DetenerFlujo, comprobar_detener, salir_por_red
@@ -33,16 +30,6 @@ import logging
 logging.getLogger("pdfminer").setLevel(logging.ERROR)
 
 log = obtener_log("rt")
-
-_NO_RT = {
-    "eliminar_deuda",
-    "entes",
-    "facturacion",
-    "otro",
-    "vuelo",
-    "reclamo_aliado",
-}
-
 
 def _fecha_ddmmaaaa(iso):
     if not iso:
@@ -59,7 +46,7 @@ def _truncar(texto, max_len=100):
 
 
 def _es_rt_operable(asunto, cuerpo, adjuntos="", remitente=""):
-    """False solo ante un falso positivo claro. Si la IA falla o duda, sigue como RT."""
+    """False solo ante un falso positivo claro de las reglas sin IA; si no, sigue como RT."""
     texto = f"{asunto}\n{cuerpo}\n{adjuntos}"
     razon_fija = razon_revision_fija(asunto, cuerpo, remitente)
     if razon_fija:
@@ -68,26 +55,6 @@ def _es_rt_operable(asunto, cuerpo, adjuntos="", remitente=""):
         return False, "cuenta desactivada o eliminada — revisión manual"
     if _es_reclamo_aliado_operativo(texto):
         return False, "aliado operativo — reclamo_aliado"
-    try:
-        resultado = clasificar_correo(asunto, cuerpo, adjuntos=adjuntos)
-    except Exception:
-        return True, ""
-    categorias = resultado.get("categorias") or []
-    confianza = resultado.get("confianza", 0)
-    if not categorias:
-        if _es_reclamo_aliado_operativo(texto):
-            return False, "aliado operativo — reclamo_aliado"
-        if _rt_sin_cola_operativa(texto):
-            return False, "acceso o incentivos — revisión manual"
-        return True, ""
-    if categorias == ["entes"] and _es_reclamo_aliado_operativo(texto):
-        return False, "aliado operativo — reclamo_aliado"
-    if (
-        len(categorias) == 1
-        and categorias[0] in _NO_RT
-        and confianza >= CONFIANZA_MINIMA
-    ):
-        return False, f"{categorias[0]} — revisión manual"
     return True, ""
 
 
@@ -384,6 +351,27 @@ def _procesar_cola(lupe):
                 "estado": "",
             },
         }
+
+        ids_cuenta = storage.ids_cuenta(resultado_ia)
+        if len(ids_cuenta) > 1:
+            mensaje_id = mensaje["id"]
+            datos["correo"]["gmail_id"] = mensaje_id
+            try:
+                storage.registrar_dos_ids(mensaje_id, datos, ids_cuenta)
+            except Exception as error:
+                errores += 1
+                log_caso(log, correo_peticionario or mensaje_id).error(
+                    "Dos IDs en la petición: no se pudo registrar en Sheet; el correo sigue sin leer: %s",
+                    error,
+                )
+                continue
+            _enviar_a_revision_manual(
+                servicio,
+                mensaje_id,
+                f"dos IDs en la petición ({', '.join(ids_cuenta)}) — revisión manual",
+                correo_peticionario,
+            )
+            continue
 
         # Otra petición del mismo RT con la regla de bloqueo ya conocida: ni Lupe ni respuesta de nuevo.
         id_rt = str(datos["correo"]["id_rt"] or "").strip()

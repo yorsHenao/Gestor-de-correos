@@ -1,11 +1,14 @@
 import sys
+import json
 import re
 import traceback
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import parse_qs
 import httplib2
 from googleapiclient.errors import HttpError
 from slack_sdk import WebClient
+from slack_sdk.errors import SlackApiError
 from dotenv import load_dotenv
 from agentes.agente_slack import AgenteSlack
 from consultar_lupe import verificar_y_capturar_habilitado
@@ -30,6 +33,14 @@ agente_slack = AgenteSlack()
 DECISIONES_HABILITADO = ("liberar", "segunda_oportunidad")
 MAX_INTENTOS_RESPUESTA = 5
 _ESTADOS_HTTP_TEMPORALES = frozenset({408, 429, 500, 502, 503, 504})
+MAX_ENLACES_SLACK = 3
+MAX_MENSAJES_ENLAZADOS = 50
+MAX_IMAGENES_ENLAZADAS = 3
+MAX_CONTEXTO_ENLAZADO = 4000
+_ENLACE_SLACK = re.compile(
+    r"https?://[\w.-]*slack\.com/archives/([A-Za-z0-9]+)/p(\d{10})(\d{6})(?:\?([^\s<>|]*))?",
+    re.I,
+)
 _CAMPO_PDF = {
     "terceros": "pdf_drive_id_terceros",
     "rt_rl": "pdf_drive_id_rt_rl",
@@ -39,6 +50,14 @@ _CAMPO_PDF = {
 
 class RespuestaPendiente(Exception):
     pass
+
+
+def _id_rt_caso(informacion):
+    return str(
+        (informacion.get("lupe") or {}).get("id")
+        or (informacion.get("correo") or {}).get("id_rt")
+        or ""
+    ).strip()
 
 
 def _formatear_hilo_ops(mensajes):
@@ -51,34 +70,186 @@ def _formatear_hilo_ops(mensajes):
     return "\n".join(lineas)
 
 
-def _descargar_primera_imagen(mensajes, clog=log):
+def _archivos_mensaje(msg, con_adjuntos=False):
+    archivos = list(msg.get("files") or [])
+    if con_adjuntos:
+        for adjunto in msg.get("attachments") or []:
+            archivos += list(adjunto.get("files") or [])
+    return archivos
+
+
+def _descargar_primera_imagen(mensajes, clog=log, omitir_raiz=True, con_adjuntos=False, max_imagenes=None):
+    respuestas = list(mensajes[1:] if omitir_raiz else mensajes)
+    archivos = [archivo for msg in respuestas for archivo in _archivos_mensaje(msg, con_adjuntos)]
+    clog.info(
+        "Slack: %d respuesta(s) y %d archivo(s) en el hilo%s",
+        len(respuestas),
+        len(archivos),
+        " (" + ", ".join(archivo.get("mimetype") or "sin mimetype" for archivo in archivos) + ")"
+        if archivos else "",
+    )
+    if not archivos:
+        clog.info("Slack: sin archivos en el hilo")
+        return None
     vio_adjunto_no_imagen = False
-    for msg in mensajes[1:]:
-        archivos = msg.get("files", [])
-        for archivo in archivos:
-            mimetype = archivo.get("mimetype") or ""
-            if mimetype.startswith("image/"):
-                url = archivo.get("url_private")
-                if not url:
-                    continue
-                try:
-                    respuesta = requests.get(
-                        url,
-                        headers={"Authorization": f"Bearer {SLACK_BOT_TOKEN}"},
-                        timeout=30,
-                    )
-                except requests.RequestException as error:
-                    clog.warning("Slack: no se pudo descargar la imagen: %s", error)
-                    continue
-                if respuesta.status_code == 200:
-                    clog.info("Slack: imagen de prueba descargada")
-                    return respuesta.content
-                clog.warning("Slack: no se pudo descargar la imagen (status %s)", respuesta.status_code)
-            elif mimetype:
-                vio_adjunto_no_imagen = True
+    intentos = 0
+    for archivo in archivos:
+        mimetype = archivo.get("mimetype") or ""
+        if mimetype.startswith("image/"):
+            url = archivo.get("url_private")
+            if not url:
+                clog.warning("Slack: imagen sin url_private (%s); no se puede descargar", archivo.get("id") or "sin id")
+                continue
+            if max_imagenes is not None and intentos >= max_imagenes:
+                clog.warning("Slack: se alcanzó el máximo de %d imagen(es) por hilo", max_imagenes)
+                break
+            intentos += 1
+            try:
+                respuesta = requests.get(
+                    url,
+                    headers={"Authorization": f"Bearer {SLACK_BOT_TOKEN}"},
+                    timeout=30,
+                )
+            except requests.RequestException as error:
+                clog.warning("Slack: no se pudo descargar la imagen: %s", _motivo_respuesta(error))
+                continue
+            if respuesta.status_code == 200:
+                clog.info("Slack: imagen de prueba descargada")
+                return respuesta.content
+            clog.warning("Slack: no se pudo descargar la imagen (status %s)", respuesta.status_code)
+        elif mimetype:
+            vio_adjunto_no_imagen = True
     if vio_adjunto_no_imagen:
         clog.info("Slack: adjunto que no es imagen (p. ej. video); la respuesta va sin anexo visual")
     return None
+
+
+def _enlaces_slack(mensajes):
+    enlaces = []
+    for msg in mensajes:
+        textos = [msg.get("text") or "", json.dumps(msg.get("blocks") or [], ensure_ascii=False)]
+        for adjunto in msg.get("attachments") or []:
+            textos += [
+                str(adjunto.get(campo) or "")
+                for campo in ("from_url", "original_url", "title_link", "text", "fallback", "pretext")
+            ]
+            canal = str(adjunto.get("channel_id") or "").strip()
+            ts = str(adjunto.get("ts") or "").strip()
+            if canal and re.fullmatch(r"\d{10}\.\d{6}", ts):
+                enlaces.append((canal, ts, str(adjunto.get("thread_ts") or "").strip()))
+        for texto in textos:
+            for coincidencia in _ENLACE_SLACK.finditer(texto):
+                canal, segundos, fraccion, consulta = coincidencia.groups()
+                consulta = (consulta or "").replace("&amp;", "&")
+                hilo = parse_qs(consulta).get("thread_ts", [""])[0].strip()
+                enlaces.append((canal.upper(), f"{segundos}.{fraccion}", hilo))
+    unicos = []
+    for enlace in enlaces:
+        if enlace[:2] not in [previo[:2] for previo in unicos]:
+            unicos.append(enlace)
+    return unicos
+
+
+def _leer_mensajes_enlazados(canal, ts, thread_ts):
+    raiz = thread_ts if thread_ts and thread_ts != ts else ""
+    if not raiz:
+        historial = cliente_slack.conversations_history(channel=canal, latest=ts, inclusive=True, limit=1)
+        mensaje = next(
+            (msg for msg in (historial.data.get("messages") or []) if str(msg.get("ts")) == ts),
+            None,
+        )
+        if mensaje is None:
+            raise LookupError("el mensaje enlazado no está en el historial del canal")
+        raiz = str(mensaje.get("thread_ts") or "")
+        if not raiz or (raiz == ts and not mensaje.get("reply_count")):
+            return [mensaje]
+    hilo = cliente_slack.conversations_replies(channel=canal, ts=raiz, limit=MAX_MENSAJES_ENLAZADOS)
+    mensajes = list(hilo.data.get("messages") or [])[:MAX_MENSAJES_ENLAZADOS]
+    if not mensajes:
+        raise LookupError("el hilo enlazado no devolvió mensajes")
+    return mensajes
+
+
+def _texto_mensajes(mensajes):
+    partes = []
+    for msg in mensajes:
+        partes.append(msg.get("text") or "")
+        for adjunto in msg.get("attachments") or []:
+            partes += [str(adjunto.get(campo) or "") for campo in ("text", "fallback", "pretext")]
+    return "\n".join(partes)
+
+
+def _corresponde_al_caso(mensajes, informacion):
+    correo = informacion.get("correo") or {}
+    lupe = informacion.get("lupe") or {}
+    texto = _texto_mensajes(mensajes)
+    for valor in (lupe.get("id"), correo.get("id_rt")):
+        digitos = re.sub(r"\D", "", str(valor or ""))
+        if len(digitos) >= 4 and re.search(rf"(?<!\d){digitos}(?!\d)", texto):
+            return True
+    minusculas = texto.lower()
+    for valor in (correo.get("correo_peticionario"), lupe.get("correo"), correo.get("correo_rt")):
+        email = str(valor or "").strip().lower()
+        if "@" in email and not storage.falta_correo_peticionario(email) and email in minusculas:
+            return True
+    return False
+
+
+def _codigo_error_slack(error):
+    if isinstance(error, SlackApiError):
+        return str((error.response or {}).get("error") or "error de Slack")
+    return _motivo_respuesta(error)
+
+
+def _evidencia_enlazada(mensajes, informacion, clog):
+    resultado = {"foto": None, "contexto": "", "enlaces": 0, "origen": ""}
+    propio = (SLACK_REVIEW_CHANNEL_ID, str((informacion.get("slack") or {}).get("thread_id") or ""))
+    enlaces = [
+        enlace for enlace in _enlaces_slack(mensajes[1:])
+        if (enlace[0], enlace[2] or enlace[1]) != propio and (enlace[0], enlace[1]) != propio
+    ]
+    resultado["enlaces"] = len(enlaces)
+    if not enlaces:
+        return resultado
+    clog.info("Slack: el hilo trae %d enlace(s) a otros mensajes de Slack", len(enlaces))
+    if len(enlaces) > MAX_ENLACES_SLACK:
+        clog.warning("Slack: solo se revisan los primeros %d enlaces", MAX_ENLACES_SLACK)
+    contextos = []
+    for canal, ts, thread_ts in enlaces[:MAX_ENLACES_SLACK]:
+        try:
+            enlazados = _leer_mensajes_enlazados(canal, ts, thread_ts)
+        except Exception as error:
+            clog.warning(
+                "Slack: no se pudo leer el mensaje enlazado %s/%s (%s); no se usa como evidencia",
+                canal, ts, _codigo_error_slack(error),
+            )
+            continue
+        if not _corresponde_al_caso(enlazados, informacion):
+            clog.warning(
+                "Slack: el mensaje enlazado %s/%s no menciona el ID ni el correo del caso; "
+                "no se hereda imagen ni texto",
+                canal, ts,
+            )
+            continue
+        clog.info("Slack: mensaje enlazado %s/%s verificado (%d mensaje(s))", canal, ts, len(enlazados))
+        texto = _formatear_hilo_ops([{}] + enlazados)
+        if texto:
+            contextos.append(texto)
+        try:
+            foto = _descargar_primera_imagen(
+                enlazados, clog, omitir_raiz=False, con_adjuntos=True, max_imagenes=MAX_IMAGENES_ENLAZADAS
+            )
+        except Exception as error:
+            clog.warning("Slack: falló la descarga en el mensaje enlazado %s/%s (%s)", canal, ts, _codigo_error_slack(error))
+            foto = None
+        if foto:
+            resultado["foto"] = foto
+            resultado["origen"] = f"{canal}/{ts}"
+            break
+    if not resultado["foto"]:
+        clog.info("Slack: no hay imagen utilizable en los mensajes enlazados; se mantiene la decisión con su formato normal")
+    resultado["contexto"] = "\n".join(contextos)[:MAX_CONTEXTO_ENLAZADO]
+    return resultado
 
 
 def _esperando_ops(informacion) -> str | None:
@@ -148,6 +319,8 @@ def _foto_bloqueado(archivo, informacion, clog):
         ts=thread_id,
     )
     foto = _descargar_primera_imagen(respuestas.data["messages"], clog)
+    if not foto:
+        foto = _evidencia_enlazada(respuestas.data["messages"], informacion, clog)["foto"]
     if not foto:
         raise RespuestaPendiente("no se pudo recuperar la imagen de prueba del hilo")
     storage.guardar_foto_prueba(archivo, foto)
@@ -329,13 +502,17 @@ def _revisar_pendientes(lupe):
             continue
 
         try:
-            resultado_ia = agente_slack.interpretar_respuesta(respuesta_ops)
+            resultado_ia = agente_slack.interpretar_respuesta(
+                respuesta_ops,
+                id_rt=_id_rt_caso(informacion),
+                clog=clog,
+            )
         except Exception as e:
             contadores["errores"] += 1
             clog.error("IA no pudo interpretar el hilo de OPS; sigue pendiente: %s", resumir_error(e))
             continue
         decision = resultado_ia["decision"]
-        clog.info("OPS: %s → decisión %s", _truncar(respuesta_ops, 150), decision)
+        clog.info("OPS: %s → decisión %s", _truncar(respuesta_ops, MAX_CONTEXTO_ENLAZADO), decision)
 
         if decision in DECISIONES_HABILITADO:
             habilitado, foto_bytes = verificar_y_capturar_habilitado(
@@ -350,13 +527,23 @@ def _revisar_pendientes(lupe):
                 continue
             informacion = storage.leer_caso(archivo)
             informacion["slack"]["decision"] = decision
+            informacion["slack"]["respuesta_ops"] = respuesta_ops
         else:
             foto_bytes = _descargar_primera_imagen(mensajes, clog)
+            enlazada = {"foto": None, "contexto": "", "enlaces": 0, "origen": ""}
+            if not foto_bytes:
+                enlazada = _evidencia_enlazada(mensajes, informacion, clog)
+                foto_bytes = enlazada["foto"]
             prueba = informacion.setdefault("slack", {}).setdefault(
                 "foto_prueba", {"aplica": False}
             )
             prueba["aplica"] = bool(foto_bytes)
+            if enlazada["origen"]:
+                prueba["origen"] = enlazada["origen"]
+            if enlazada["contexto"]:
+                informacion["slack"]["contexto_enlazado"] = enlazada["contexto"]
             informacion["slack"]["decision"] = decision
+            informacion["slack"]["respuesta_ops"] = respuesta_ops
             mapeo = storage.leer_mapeo_causales()
             regla = informacion["lupe"]["regla_bloqueo"]
             if regla in mapeo["mapeo"]:

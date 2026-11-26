@@ -34,6 +34,30 @@ def _numero_env(variable, defecto, tipo=int):
         return tipo(defecto)
 
 
+_ESFUERZOS_GROQ = ("none", "default", "low", "medium", "high")
+
+
+def _texto_permitido_env(variable, defecto, permitidos):
+    texto = (os.getenv(variable) or "").strip().lower()
+    if not texto:
+        return defecto
+    if texto not in permitidos:
+        print(f"Aviso: {variable}={texto!r} no es válido; se usa {defecto}", file=sys.stderr)
+        return defecto
+    return texto
+
+
+def _entero_o_nada_env(variable):
+    texto = (os.getenv(variable) or "").strip()
+    if not texto:
+        return None
+    try:
+        return int(texto)
+    except ValueError:
+        print(f"Aviso: {variable}={texto!r} no es un número válido; se ignora", file=sys.stderr)
+        return None
+
+
 def _ruta_env(variable, defecto):
     texto = (os.getenv(variable) or "").strip()
     ruta = Path(texto) if texto else BASE_DIR / defecto
@@ -102,6 +126,9 @@ IA_PROVIDER = os.getenv("IA_PROVIDER", "groq").lower()
 GROQ_MODEL = os.getenv("GROQ_MODEL", "").strip() or "openai/gpt-oss-120b"
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "").strip() or "gemini-3.8-flash"
 GEMINI_TIMEOUT_SEG = _numero_env("GEMINI_TIMEOUT_SEG", "120")
+GROQ_REASONING_EFFORT = _texto_permitido_env("GROQ_REASONING_EFFORT", "low", _ESFUERZOS_GROQ)
+GROQ_MAX_COMPLETION_TOKENS = _numero_env("GROQ_MAX_COMPLETION_TOKENS", "4096")
+GEMINI_THINKING_BUDGET = _entero_o_nada_env("GEMINI_THINKING_BUDGET")
 URL_LUPE = os.getenv("URL_LUPE", "").strip() or "https://lupe.rappi.com/"
 URL_FORMULARIO = os.getenv("URL_FORMULARIO", "").strip() or "https://master.d3i85um4nwfu2v.amplifyapp.com/"
 CORREOS_REVISION_MANUAL = tuple(
@@ -128,6 +155,10 @@ ENTES_TIMEOUT_FORM = _numero_env("ENTES_TIMEOUT_FORM", "120")
 ENTES_MAX_INTENTOS = _numero_env("ENTES_MAX_INTENTOS", "3")
 ENTES_MAX_FALLOS_RONDA = _numero_env("ENTES_MAX_FALLOS_RONDA", "2")
 ENTES_MAX_IMAGENES = max(0, _numero_env("ENTES_MAX_IMAGENES", "3"))
+ENTES_PERMITIR_ENVIO_REAL = (os.getenv("ENTES_PERMITIR_ENVIO_REAL") or "true").strip().lower() in (
+    "1", "true", "si", "sí", "yes"
+)
+ENTES_CANDADO = BASE_DIR / "data" / "entes.lock"
 
 # Servicio automático: ciclo, dashboard y alertas.
 CICLO_HORAS = _numero_env("CICLO_HORAS", "4", float)
@@ -139,4 +170,4 @@ ALERTAS_CANALES = [
     if canal.strip()
 ]
 ALERTAS_EMAIL = os.getenv("ALERTAS_EMAIL", "")
-ALERTAS_SLACK_CANAL = os.getenv("ALERTAS_SLACK_CANAL", "")
+ALERTAS_SLACK_CANAL = os.getenv("ALERTAS_SLACK_CANAL", "")

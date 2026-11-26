@@ -9,6 +9,7 @@ try:
     from scripts.agentes.agente_clasificador import clasificar_correo
 except ModuleNotFoundError:
     from agentes.agente_clasificador import clasificar_correo
+from entes.telefono import tiene_telefono_extranjero as _tiene_telefono_extranjero
 from gmail_cuerpo import extraer_contenido
 from flow_control import DetenerFlujo, comprobar_detener, salir_por_red
 from config import (
@@ -360,23 +361,6 @@ def _rt_sin_cola_operativa(texto):
     )
 
 
-_TEL_INTERNACIONAL = re.compile(
-    r"(?:(?<![\w+.,$])\+|(?<![\w.,$])00)\s?\d[\d\s().-]{6,}\d"
-)
-
-
-def _tiene_telefono_extranjero(texto):
-    """Teléfono con indicativo de otro país (+51, +1, 0052...). Colombia (+57) no cuenta."""
-    for hallado in _TEL_INTERNACIONAL.finditer(str(texto or "")):
-        crudo = hallado.group(0).strip()
-        digitos = re.sub(r"\D", "", crudo)
-        if crudo.startswith("00"):
-            digitos = digitos[2:]
-        if len(digitos) < 8:
-            continue
-        if not digitos.startswith("57"):
-            return True
-    return False
 
 
 def _decidir_etiqueta(resultado, texto="", remitente=""):
@@ -386,7 +370,7 @@ def _decidir_etiqueta(resultado, texto="", remitente=""):
     if _es_consulta_mismo_caso(texto, remitente):
         return LABEL_MANUAL, "coordinación mismo caso — revisión manual"
 
-    if _es_cuenta_desactivada_o_eliminada(texto):
+    if _es_cuenta_desactivada_o_eliminada(texto) and "entes" not in categorias:
         return LABEL_MANUAL, "cuenta desactivada o eliminada — revisión manual"
 
     if _es_reclamo_aliado_operativo(texto) and (

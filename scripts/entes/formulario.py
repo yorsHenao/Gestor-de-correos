@@ -5,11 +5,12 @@ El correo se imprime a PDF tal como llegó; no se redacta otro documento.
 """
 
 import html
+import os
 import re
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
-from config import BASE_DIR, ENTES_TIMEOUT_FORM, URL_FORMULARIO
+from config import BASE_DIR, ENTES_PERMITIR_ENVIO_REAL, ENTES_TIMEOUT_FORM, URL_FORMULARIO
 
 MAX_ARCHIVOS = 10
 MAX_BYTES = 50 * 1024 * 1024
@@ -27,6 +28,28 @@ CAPTURAS = BASE_DIR / "logs" / "entes_formulario"
 ENVIO_OK = "ok"
 ENVIO_FALLO = "fallo"
 ENVIO_INCIERTO = "incierto"
+ENVIO_BLOQUEADO = "bloqueado"
+PASO_SERVICIO = "entes"
+_RADICADO = re.compile(
+    r"\b([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b"
+    r"|(?:radicado|n[úu]mero|\bid\b|#)\s*[:#]?\s*([A-Za-z0-9-]*\d[A-Za-z0-9-]{2,})",
+    re.I,
+)
+
+
+def bloqueo_envio_real():
+    if not ENTES_PERMITIR_ENVIO_REAL:
+        return "ENTES_PERMITIR_ENVIO_REAL=false en el .env"
+    if os.getenv("PROYECTO_E_PASO") != PASO_SERVICIO:
+        return "solo el paso Entes lanzado por el servicio puede enviar el formulario real"
+    return ""
+
+
+def radicado_de(texto):
+    hallado = _RADICADO.search(texto or "")
+    if not hallado:
+        return ""
+    return hallado.group(1) or hallado.group(2) or ""
 
 
 def armar_formulario(datos, lupe, pdfs, correo_agente):
@@ -166,7 +189,11 @@ def enviar_formulario(playwright, campos, timeout_seg=None):
       mensaje. Se puede reintentar sin riesgo de duplicar.
     - incierto: se pulsó Submit y no hubo respuesta en `timeout_seg`.
       No se reintenta, para no enviar dos veces.
+    - bloqueado: el envío real no está permitido (ver `bloqueo_envio_real`); no abre el navegador.
     """
+    bloqueo = bloqueo_envio_real()
+    if bloqueo:
+        return {"estado": ENVIO_BLOQUEADO, "detalle": f"Envío real bloqueado: {bloqueo}"}
     timeout_seg = timeout_seg or ENTES_TIMEOUT_FORM
     browser = playwright.chromium.launch(headless=False)
     try:
@@ -201,7 +228,7 @@ def _esperar_confirmacion(page, ya_vistos, timeout_seg):
             if texto in ya_vistos:
                 continue
             if TEXTO_OK in texto:
-                return {"estado": ENVIO_OK, "detalle": texto}
+                return {"estado": ENVIO_OK, "detalle": texto, "radicado": radicado_de(texto)}
             return {"estado": ENVIO_FALLO, "detalle": f"El formulario respondió: {texto[:300]}"}
         errores = _errores_campo(page)
         if errores:

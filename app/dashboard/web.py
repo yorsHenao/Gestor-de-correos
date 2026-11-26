@@ -30,6 +30,7 @@ _ORDEN_RT = (
     "En Slack - pendiente",
     "Petición repetida - caso pendiente",
     "Petición repetida - revisar",
+    "Dos IDs en la petición - revisar",
     "Nuevo",
     "Caso manual",
     "Sin cuenta",
@@ -54,6 +55,7 @@ _ATENCION_RT = {
     "nuevo",
     "caso manual",
     "petición repetida - revisar",
+    "dos ids en la petición - revisar",
 }
 _ATENCION_ENTES = {
     "error de envío - reintento 1",

@@ -24,6 +24,7 @@ ESTADOS_PETICION_REPETIDA = frozenset({
     ESTADO_PETICION_REPETIDA_PENDIENTE,
     ESTADO_PETICION_REPETIDA_REVISAR,
 })
+ESTADO_DOS_IDS_REVISAR = "Dos IDs en la petición - revisar"
 ESTADOS_SIN_CUENTA = frozenset({"Sin cuenta - enviado", "Sin cuenta - pendiente"})
 ESTADOS_CRUCE_PETICIONARIO = ESTADOS_DUPLICADO_RT | {"Caso manual"} | ESTADOS_SIN_CUENTA
 CORREO_HUB = "recepcion.hub@rappi.com"
@@ -377,6 +378,36 @@ def registrar_peticion_revisar(mensaje_id, datos, referencia):
     datos["completado"] = False
     datos["peticion_previa"] = dict(referencia or {})
     estado = ESTADO_PETICION_REPETIDA_REVISAR
+    registro.guardar_caso_rt(datos, estado)
+    _actualizar_sheet_peticion_repetida(datos, estado)
+    return estado
+
+
+def ids_cuenta(datos_extraidos):
+    datos_extraidos = datos_extraidos or {}
+    valores = datos_extraidos.get("ids_rt")
+    if isinstance(valores, (str, int)):
+        valores = re.split(r"[,;/|\s]+", str(valores))
+    elif not isinstance(valores, (list, tuple)):
+        valores = []
+    ids = []
+    for valor in [datos_extraidos.get("id_rt"), *valores]:
+        digitos = re.sub(r"\D", "", str(valor or ""))
+        if digitos and digitos not in ids:
+            ids.append(digitos)
+    return ids
+
+
+def registrar_dos_ids(mensaje_id, datos, ids):
+    from app import registro
+
+    correo = datos.setdefault("correo", {})
+    correo["gmail_id"] = correo.get("gmail_id") or mensaje_id
+    correo["ids_rt"] = list(ids)
+    datos.setdefault("lupe", {})["regla_bloqueo"] = ""
+    datos.setdefault("slack", {})["thread_id"] = ""
+    datos["completado"] = False
+    estado = ESTADO_DOS_IDS_REVISAR
     registro.guardar_caso_rt(datos, estado)
     _actualizar_sheet_peticion_repetida(datos, estado)
     return estado

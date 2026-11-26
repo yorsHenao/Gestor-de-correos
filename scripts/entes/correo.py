@@ -89,6 +89,16 @@ def leer_mensaje(servicio, message_id, clog):
     }
 
 
+def etiquetas_mensaje(servicio, message_id):
+    msg = (
+        servicio.users()
+        .messages()
+        .get(userId="me", id=message_id, format="minimal")
+        .execute()
+    )
+    return set(msg.get("labelIds") or [])
+
+
 def correo_agente(servicio):
     perfil = servicio.users().getProfile(userId="me").execute()
     return (perfil.get("emailAddress") or "").strip()

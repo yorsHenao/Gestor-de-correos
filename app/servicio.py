@@ -8,7 +8,7 @@ import sys
 
 from filelock import FileLock, Timeout
 
-from app import registro, scheduler
+from app import orquestador, registro, scheduler
 from app.alertas import alertar
 from config import DASHBOARD_PUERTO, DASHBOARD_URL
 
@@ -46,6 +46,10 @@ def iniciar_servicio():
         return 1
     finally:
         scheduler.detener()
+        try:
+            orquestador.terminar_paso_en_curso()
+        except Exception as error:
+            log.warning("No se pudo cortar el paso en curso: %s", error, **_EXTRA)
         candado.release()
         log.info("Servicio detenido", **_EXTRA)
     return 0
